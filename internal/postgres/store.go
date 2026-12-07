@@ -3,10 +3,12 @@ package postgres
 import (
 	"context"
 	"database/sql"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,8 +25,10 @@ var (
 	ErrCommitUnconfirmed    = errors.New("database commit outcome is unconfirmed")
 )
 
-//go:embed migrations/001_initial.sql
-var initialMigration string
+const latestMigrationVersion = 2
+
+//go:embed migrations/*.sql
+var migrations embed.FS
 
 type Store struct {
 	db           *sql.DB
@@ -56,6 +60,25 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+func (s *Store) CheckReady(ctx context.Context) error {
+	queryCtx, cancel := s.operationContext(ctx)
+	defer cancel()
+	var ready bool
+	if err := s.db.QueryRowContext(queryCtx, `
+		SELECT EXISTS (
+			SELECT 1 FROM schema_migrations WHERE version = $1
+		) AND to_regclass('profiles') IS NOT NULL
+		  AND to_regclass('interaction_pairs') IS NOT NULL
+		  AND to_regclass('reactions') IS NOT NULL
+		  AND to_regclass('matches') IS NOT NULL`, latestMigrationVersion).Scan(&ready); err != nil {
+		return classifyError("check database readiness", err)
+	}
+	if !ready {
+		return errors.New("required database migration is not applied")
+	}
+	return nil
+}
+
 func (s *Store) Migrate(ctx context.Context) error {
 	txCtx, cancel := context.WithTimeout(ctx, s.queryTimeout)
 	defer cancel()
@@ -75,21 +98,38 @@ func (s *Store) Migrate(ctx context.Context) error {
 		)`); err != nil {
 		return classifyError("create migration table", err)
 	}
-	var applied bool
-	if err := tx.QueryRowContext(txCtx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 1)`).Scan(&applied); err != nil {
-		return classifyError("read migration version", err)
+	files, err := fs.Glob(migrations, "migrations/*.sql")
+	if err != nil {
+		return fmt.Errorf("list embedded migrations: %w", err)
 	}
-	if !applied {
-		for _, statement := range strings.Split(initialMigration, ";") {
+	for _, file := range files {
+		versionText := strings.SplitN(strings.TrimPrefix(file, "migrations/"), "_", 2)[0]
+		version, err := strconv.Atoi(versionText)
+		if err != nil || version < 1 {
+			return fmt.Errorf("invalid migration filename %q", file)
+		}
+		var applied bool
+		if err := tx.QueryRowContext(txCtx,
+			`SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, version).Scan(&applied); err != nil {
+			return classifyError("read migration version", err)
+		}
+		if applied {
+			continue
+		}
+		migration, err := migrations.ReadFile(file)
+		if err != nil {
+			return fmt.Errorf("read embedded migration %q: %w", file, err)
+		}
+		for _, statement := range strings.Split(string(migration), ";") {
 			if strings.TrimSpace(statement) == "" {
 				continue
 			}
 			if _, err := tx.ExecContext(txCtx, statement); err != nil {
-				return classifyError("apply migration 1", err)
+				return classifyError(fmt.Sprintf("apply migration %d", version), err)
 			}
 		}
-		if _, err := tx.ExecContext(txCtx, `INSERT INTO schema_migrations (version) VALUES (1)`); err != nil {
-			return classifyError("record migration 1", err)
+		if _, err := tx.ExecContext(txCtx, `INSERT INTO schema_migrations (version) VALUES ($1)`, version); err != nil {
+			return classifyError(fmt.Sprintf("record migration %d", version), err)
 		}
 	}
 	if err := tx.Commit(); err != nil {

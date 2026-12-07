@@ -40,6 +40,9 @@ func main() {
 	}
 	dependency := &profileServer{profiles: profiles, mode: "ok", slowFor: time.Duration(slowMillis) * time.Millisecond}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("GET /v1/profiles/{id}", dependency.get)
 	mux.HandleFunc("PUT /_admin/mode", dependency.setMode)
 	server := &http.Server{

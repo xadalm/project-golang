@@ -96,6 +96,14 @@ func (s *Service) Inspect(ctx context.Context, sourceID, targetID string) (Resul
 	return s.result(pair, false), nil
 }
 
+func (s *Service) ExcludedTargets(ctx context.Context, sourceID string) ([]string, error) {
+	targets, err := s.repository.ExcludedTargets(ctx, sourceID)
+	if err != nil {
+		return nil, fmt.Errorf("list excluded interaction targets: %w", err)
+	}
+	return targets, nil
+}
+
 func (s *Service) verifyParticipants(ctx context.Context, sourceID, targetID string) error {
 	if s.verifier == nil {
 		return nil

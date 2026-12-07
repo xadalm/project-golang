@@ -10,12 +10,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"example.com/linkup/internal/demo"
 	"example.com/linkup/internal/interaction"
 	"example.com/linkup/internal/memory"
+	"example.com/linkup/internal/profiles"
+	pb "example.com/linkup/internal/ranking/pb"
+	"example.com/linkup/internal/readiness"
+	"google.golang.org/grpc"
 )
 
 type participantMap map[string]interaction.Participant
@@ -89,6 +94,185 @@ func TestDiscoveryFiltersThenPaginatesAndReturnsEmptyArray(t *testing.T) {
 	}
 }
 
+type recordingRanker struct {
+	request  *pb.RankRequest
+	response *pb.RankResponse
+	err      error
+}
+
+func (r *recordingRanker) Rank(_ context.Context, request *pb.RankRequest, _ ...grpc.CallOption) (*pb.RankResponse, error) {
+	copyRequest := &pb.RankRequest{}
+	for _, candidate := range request.Candidates {
+		copyRequest.Candidates = append(copyRequest.Candidates, &pb.RankCandidate{
+			Id: candidate.Id, SharedInterests: candidate.SharedInterests,
+			InterestCount: candidate.InterestCount,
+		})
+	}
+	r.request = copyRequest
+	return r.response, r.err
+}
+
+func TestRankedDiscoveryFiltersBeforeRPCAndPaginatesAfterRanking(t *testing.T) {
+	profileRepository := memory.NewProfiles(demo.Profiles())
+	profileService := profiles.NewService(profileRepository)
+	ctx := context.Background()
+	if _, err := profileService.Update(ctx, "u2", "u2", 1, []string{"go", "backend", "music", "rust"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := profileService.Update(ctx, "u5", "u5", 1, []string{"go", "music", "systems"}); err != nil {
+		t.Fatal(err)
+	}
+	interactions := memory.NewInteractions()
+	interactionService := interaction.NewService(interactions, nil)
+	if _, err := interactionService.Block(ctx, "u1", "u2"); err != nil {
+		t.Fatal(err)
+	}
+	ranker := &recordingRanker{response: &pb.RankResponse{OrderedIds: []string{"u6", "u5"}}}
+	api, err := NewWithOptions(profileRepository, interactionService, time.Second,
+		slog.New(slog.NewTextHandler(io.Discard, nil)), Options{
+			MaxActiveRequests: 4, MaxQueuedRequests: 4, ReadWorkers: 2,
+			RankTimeout: 200 * time.Millisecond, Ranker: ranker,
+			Readiness: func() readiness.Snapshot { return readiness.Snapshot{Ready: true} },
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first := request(t, api.Handler(), http.MethodGet, "/v1/me/discovery?interest=go&rank=grpc&limit=1&offset=0", "u1")
+	var page discoveryResponse
+	if err := json.Unmarshal(first.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if first.Code != http.StatusOK || len(page.Items) != 1 || page.Items[0].ID != "u6" || page.Ranking != "grpc" || page.Fallback {
+		t.Fatalf("unexpected first ranked page: status=%d body=%s", first.Code, first.Body)
+	}
+	if len(ranker.request.Candidates) != 2 || ranker.request.Candidates[0].Id != "u5" || ranker.request.Candidates[1].Id != "u6" {
+		t.Fatalf("ranking received an excluded or unfiltered candidate: %+v", ranker.request)
+	}
+	if page.Items[0].CommonInterests != 1 || page.Items[0].InterestCount != 2 {
+		t.Fatalf("ranking feature DTO missing: %+v", page.Items[0])
+	}
+	second := request(t, api.Handler(), http.MethodGet, "/v1/me/discovery?interest=go&rank=grpc&limit=1&offset=1", "u1")
+	if err := json.Unmarshal(second.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if second.Code != http.StatusOK || len(page.Items) != 1 || page.Items[0].ID != "u5" {
+		t.Fatalf("unexpected second ranked page: status=%d body=%s", second.Code, second.Body)
+	}
+}
+
+func TestRankedDiscoveryUsesLocalFallbackForMalformedRPCResponse(t *testing.T) {
+	profileRepository := memory.NewProfiles(demo.Profiles())
+	interactionRepository := memory.NewInteractions()
+	ranker := &recordingRanker{response: &pb.RankResponse{OrderedIds: []string{"u2", "u2"}}}
+	api, err := NewWithOptions(profileRepository, interaction.NewService(interactionRepository, nil), time.Second,
+		slog.New(slog.NewTextHandler(io.Discard, nil)), Options{
+			MaxActiveRequests: 2, MaxQueuedRequests: 1, ReadWorkers: 1,
+			RankTimeout: 200 * time.Millisecond, Ranker: ranker,
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := request(t, api.Handler(), http.MethodGet, "/v1/me/discovery?interest=go&rank=grpc", "u1")
+	var page discoveryResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || page.Ranking != "fallback" || !page.Fallback ||
+		len(page.Items) != 3 || page.Items[0].ID != "u2" || page.Items[1].ID != "u5" || page.Items[2].ID != "u6" {
+		t.Fatalf("unexpected local fallback response: status=%d body=%s", response.Code, response.Body)
+	}
+}
+
+type oneShotBlockingProfiles struct {
+	profiles.Repository
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *oneShotBlockingProfiles) GetProfile(ctx context.Context, id string) (profiles.Profile, error) {
+	blocked := false
+	r.once.Do(func() {
+		blocked = true
+		close(r.entered)
+	})
+	if blocked {
+		select {
+		case <-ctx.Done():
+			return profiles.Profile{}, ctx.Err()
+		case <-r.release:
+		}
+	}
+	return r.Repository.GetProfile(ctx, id)
+}
+
+func TestHTTPAdmissionBoundAndDrain(t *testing.T) {
+	base := memory.NewProfiles(demo.Profiles())
+	profileRepository := &oneShotBlockingProfiles{
+		Repository: base,
+		entered:    make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+	ready := readiness.Snapshot{Ready: true}
+	api, err := NewWithOptions(profileRepository,
+		interaction.NewService(memory.NewInteractions(), nil), time.Second,
+		slog.New(slog.NewTextHandler(io.Discard, nil)), Options{
+			MaxActiveRequests: 1, MaxQueuedRequests: 1, ReadWorkers: 1,
+			RankTimeout: 200 * time.Millisecond,
+			Readiness:   func() readiness.Snapshot { return ready },
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := api.Handler()
+	firstResult := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		firstResult <- request(t, handler, http.MethodGet, "/v1/profiles/u1", "u1")
+	}()
+	select {
+	case <-profileRepository.entered:
+	case <-time.After(time.Second):
+		t.Fatal("first request did not reach the protected handler")
+	}
+
+	queuedResult := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		queuedResult <- request(t, handler, http.MethodGet, "/v1/profiles/u1", "u1")
+	}()
+	waitForAdmissionState(t, api, 1, 1)
+	overloaded := request(t, handler, http.MethodGet, "/v1/profiles/u1", "u1")
+	if overloaded.Code != http.StatusServiceUnavailable || !strings.Contains(overloaded.Body.String(), "request_capacity_exceeded") {
+		t.Fatalf("full admission queue response = %d %s", overloaded.Code, overloaded.Body)
+	}
+	ready = readiness.Snapshot{Ready: false, Draining: true}
+	api.Drain()
+	queued := <-queuedResult
+	if queued.Code != http.StatusServiceUnavailable || !strings.Contains(queued.Body.String(), "server_draining") {
+		t.Fatalf("queued request during drain = %d %s", queued.Code, queued.Body)
+	}
+	close(profileRepository.release)
+	first := <-firstResult
+	if first.Code != http.StatusOK {
+		t.Fatalf("already admitted request should finish during drain: %d %s", first.Code, first.Body)
+	}
+	if err := api.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("wait for drained request: %v", err)
+	}
+	notReady := request(t, handler, http.MethodGet, "/readyz", "")
+	if notReady.Code != http.StatusServiceUnavailable {
+		t.Fatalf("readiness during drain = %d, want 503", notReady.Code)
+	}
+	newRequest := request(t, handler, http.MethodGet, "/v1/profiles/u1", "u1")
+	if newRequest.Code != http.StatusServiceUnavailable {
+		t.Fatalf("new operation after drain = %d, want 503", newRequest.Code)
+	}
+	live := request(t, handler, http.MethodGet, "/livez", "")
+	if live.Code != http.StatusOK {
+		t.Fatalf("liveness during drain = %d, want 200", live.Code)
+	}
+}
+
 func TestLikeRepeatOppositeReactionAndInspection(t *testing.T) {
 	api, _ := newTestServer(t)
 	handler := api.Handler()
@@ -97,6 +281,7 @@ func TestLikeRepeatOppositeReactionAndInspection(t *testing.T) {
 	if err := json.Unmarshal(initial.Body.Bytes(), &initialPair); err != nil {
 		t.Fatal(err)
 	}
+
 	if initial.Code != http.StatusOK || initialPair.Status != string(interaction.StatusNone) || initialPair.Matched {
 		t.Fatalf("unexpected absent pair result: %s", initial.Body)
 	}
@@ -298,4 +483,17 @@ type participantFailure struct {
 
 func (p participantFailure) GetParticipant(context.Context, string) (interaction.Participant, error) {
 	return interaction.Participant{}, p.err
+}
+
+func waitForAdmissionState(t *testing.T, api *Server, active, waiting int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		state := api.admission.Snapshot()
+		if state.Active == active && state.Waiting == waiting {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("admission state did not reach active=%d waiting=%d: %+v", active, waiting, api.admission.Snapshot())
 }

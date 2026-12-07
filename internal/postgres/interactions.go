@@ -25,6 +25,34 @@ func (s *Store) ReadPair(ctx context.Context, sourceID, targetID string) (intera
 	return pair, nil
 }
 
+func (s *Store) ExcludedTargets(ctx context.Context, sourceID string) ([]string, error) {
+	queryCtx, cancel := s.operationContext(ctx)
+	defer cancel()
+	rows, err := s.db.QueryContext(queryCtx, `
+		SELECT CASE WHEN p.user_low = $1 THEN p.user_high ELSE p.user_low END
+		FROM interaction_pairs p
+		LEFT JOIN matches m ON m.user_low = p.user_low AND m.user_high = p.user_high
+		WHERE (p.user_low = $1 OR p.user_high = $1)
+		  AND (p.blocked_by IS NOT NULL OR COALESCE(m.active, false))
+		ORDER BY 1`, sourceID)
+	if err != nil {
+		return nil, classifyError("list excluded interaction targets", err)
+	}
+	defer rows.Close()
+	excluded := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, classifyError("scan excluded interaction target", err)
+		}
+		excluded = append(excluded, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, classifyError("iterate excluded interaction targets", err)
+	}
+	return excluded, nil
+}
+
 func (s *Store) UpdatePair(
 	ctx context.Context,
 	sourceID, targetID string,

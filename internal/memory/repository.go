@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"errors"
+	"sort"
 	"sync"
 
 	"example.com/linkup/internal/discovery"
@@ -81,6 +82,10 @@ func (r *ProfilesRepository) ListProfiles(ctx context.Context) ([]profiles.Profi
 			ID: profile.ID, Active: profile.Active, Interests: append([]string{}, profile.Interests...),
 			Version: r.versions[profile.ID],
 		})
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
+	if len(result) > profiles.DiscoveryWindowLimit {
+		result = result[:profiles.DiscoveryWindowLimit]
 	}
 	return result, nil
 }

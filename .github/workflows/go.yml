@@ -37,6 +37,12 @@ jobs:
         run: go test ./...
       - name: PostgreSQL integration tests
         run: go test -tags=integration ./...
+      - name: End-to-end MVP through Compose
+        env:
+          POSTGRES_PORT: 15432
+          APP_PORT: 18080
+          MVP_BASE_URL: http://127.0.0.1:18080
+        run: sh scripts/accept-mvp.sh
       - name: Vet
         run: go vet ./...
       - name: Race detector

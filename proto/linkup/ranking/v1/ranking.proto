@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package linkup.ranking.v1;
+
+option go_package = "example.com/linkup/internal/ranking/pb;rankingpb";
+
+service Ranker {
+  rpc Rank(RankRequest) returns (RankResponse);
+}
+
+message RankCandidate {
+  string id = 1;
+  uint32 shared_interests = 2;
+  uint32 interest_count = 3;
+}
+
+message RankRequest {
+  repeated RankCandidate candidates = 1;
+}
+
+message RankResponse {
+  repeated string ordered_ids = 1;
+}

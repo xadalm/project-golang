@@ -1,0 +1,7 @@
+.git
+.github
+.vscode
+*.http
+README.md
+**/*_test.go
+**/*.sum.tmp

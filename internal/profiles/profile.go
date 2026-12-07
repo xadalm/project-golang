@@ -7,6 +7,8 @@ import (
 	"strings"
 )
 
+const DiscoveryWindowLimit = 200
+
 var (
 	ErrNotFound        = errors.New("profile not found")
 	ErrForbidden       = errors.New("profile edit forbidden")

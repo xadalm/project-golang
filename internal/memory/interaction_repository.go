@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"errors"
+	"sort"
 	"sync"
 
 	"example.com/linkup/internal/interaction"
@@ -74,6 +75,27 @@ func (r *InteractionRepository) ReadPair(ctx context.Context, sourceID, targetID
 	defer r.mu.RUnlock()
 	stored := r.pairs[makePairKey(sourceID, targetID)]
 	return pairState(stored, sourceID, targetID), nil
+}
+
+func (r *InteractionRepository) ExcludedTargets(ctx context.Context, sourceID string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	excluded := make([]string, 0)
+	for key, pair := range r.pairs {
+		if pair.blockedBy != "" || pair.matched {
+			switch sourceID {
+			case key.left:
+				excluded = append(excluded, key.right)
+			case key.right:
+				excluded = append(excluded, key.left)
+			}
+		}
+	}
+	sort.Strings(excluded)
+	return excluded, nil
 }
 
 func (r *InteractionRepository) UpdatePair(

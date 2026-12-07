@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -109,6 +110,10 @@ func TestPostgresAtomicMatchAndRollback(t *testing.T) {
 	if err != nil || !pair.Matched {
 		t.Fatalf("read match after commit: result=%+v err=%v", pair, err)
 	}
+	excluded, err := fixture.store.ExcludedTargets(ctx, "u1")
+	if err != nil || len(excluded) != 1 || excluded[0] != "u2" {
+		t.Fatalf("matched profile not excluded from discovery: ids=%v err=%v", excluded, err)
+	}
 
 	if _, err := service.React(ctx, "u1", "u3", interaction.StatusPending); err != nil {
 		t.Fatalf("seed first reaction for rollback test: %v", err)
@@ -139,6 +144,84 @@ func TestPostgresAtomicMatchAndRollback(t *testing.T) {
 	}
 	if rows != 0 {
 		t.Fatalf("match row survived rollback: %d", rows)
+	}
+}
+
+func TestPostgresMigrationUpgradesLegacySchemaAndPreservesProfile(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("TEST_DATABASE_URL"))
+	if dsn == "" {
+		t.Fatal("TEST_DATABASE_URL is required for PostgreSQL integration tests")
+	}
+	admin, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatalf("open test database: %v", err)
+	}
+	defer admin.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	schema := fmt.Sprintf("upgrade_%d", time.Now().UnixNano())
+	if _, err := admin.ExecContext(ctx, `CREATE SCHEMA `+schema); err != nil {
+		t.Fatalf("create upgrade schema: %v", err)
+	}
+	defer func() {
+		if _, err := admin.ExecContext(context.Background(), `DROP SCHEMA `+schema+` CASCADE`); err != nil {
+			t.Errorf("drop upgrade schema: %v", err)
+		}
+	}()
+	dsnURL, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatalf("parse test database URL: %v", err)
+	}
+	query := dsnURL.Query()
+	query.Set("search_path", schema)
+	query.Set("application_name", "legacy-upgrade-test")
+	dsnURL.RawQuery = query.Encode()
+	store, err := postgres.Open(ctx, dsnURL.String(), 4, 5*time.Second, 2*time.Second)
+	if err != nil {
+		t.Fatalf("open migration store: %v", err)
+	}
+	defer store.Close()
+	if err := store.CheckReady(ctx); err == nil {
+		t.Fatal("empty database schema must not be ready after a successful connection")
+	}
+	legacyDB, err := sql.Open("pgx", dsnURL.String())
+	if err != nil {
+		t.Fatalf("open legacy database schema: %v", err)
+	}
+	defer legacyDB.Close()
+	if _, err := legacyDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`); err != nil {
+		t.Fatalf("create legacy migration history: %v", err)
+	}
+	initial, err := os.ReadFile(filepath.Join("migrations", "001_initial.sql"))
+	if err != nil {
+		t.Fatalf("read initial migration fixture: %v", err)
+	}
+	for _, statement := range strings.Split(string(initial), ";") {
+		if strings.TrimSpace(statement) == "" {
+			continue
+		}
+		if _, err := legacyDB.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("apply legacy migration: %v", err)
+		}
+	}
+	if _, err := legacyDB.ExecContext(ctx, `INSERT INTO schema_migrations (version) VALUES (1)`); err != nil {
+		t.Fatalf("record legacy migration: %v", err)
+	}
+	if err := store.CheckReady(ctx); err == nil {
+		t.Fatal("legacy schema without latest migration must not be ready")
+	}
+	if _, err := legacyDB.ExecContext(ctx, `INSERT INTO profiles (user_id, active, interests, version) VALUES ('legacy', true, '["go"]', 7)`); err != nil {
+		t.Fatalf("insert legacy profile: %v", err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("upgrade legacy schema: %v", err)
+	}
+	profile, err := store.GetProfile(ctx, "legacy")
+	if err != nil || profile.Version != 7 || len(profile.Interests) != 1 || profile.Interests[0] != "go" {
+		t.Fatalf("legacy profile changed by migration: profile=%+v err=%v", profile, err)
+	}
+	if err := store.CheckReady(ctx); err != nil {
+		t.Fatalf("upgraded schema should be ready: %v", err)
 	}
 }
 

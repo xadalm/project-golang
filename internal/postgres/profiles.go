@@ -40,7 +40,7 @@ func (s *Store) ListProfiles(ctx context.Context) ([]profiles.Profile, error) {
 	defer cancel()
 	rows, err := s.db.QueryContext(queryCtx, `
 		SELECT user_id, active, interests, version
-		FROM profiles ORDER BY user_id`)
+		FROM profiles ORDER BY user_id LIMIT $1`, profiles.DiscoveryWindowLimit)
 	if err != nil {
 		return nil, classifyError("list profiles", err)
 	}
